@@ -40,7 +40,7 @@ cat > "$MANAGER_PATH" <<'EOF'
 set -u
 
 # 本地管理脚本版本（上传 GitHub 后，选「更新脚本」才会同步到别人机器）
-SCRIPT_VERSION="2026.07.24.2"
+SCRIPT_VERSION="2026.11.27.1"
 
 APP_NAME="OpenList"
 MANAGER_DIR="${OPENLIST_MANAGER_DIR:-$HOME/.openlist-manager}"
@@ -1119,6 +1119,7 @@ password_menu() {
   require_installed || return 1
   prepare_dirs
 
+  printf "默认管理员用户名：%badmin%b\n\n" "$GREEN" "$NC"
   echo "1. 随机生成新密码"
   echo "2. 手动设置新密码"
   echo "0. 返回主菜单"
@@ -1151,7 +1152,7 @@ password_menu() {
         print_msg "$RED" "设置密码失败。"
         return 1
       }
-      print_msg "$GREEN" "管理员密码已重置。"
+      print_msg "$GREEN" "管理员（admin）密码已重置。"
       if is_running; then
         print_msg "$BLUE" "正在重启 OpenList，使新密码立即生效并清除登录封禁..."
         restart_openlist
