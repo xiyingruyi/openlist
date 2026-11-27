@@ -9,11 +9,37 @@ mkdir -p "$MANAGER_DIR"
 rm -f "$MANAGER_DIR/api-token" 2>/dev/null || true
 
 remove_legacy_entry() {
+  local legacy target
   for legacy in "/usr/local/bin/openlist" "/opt/homebrew/bin/openlist"; do
-    if [ -L "$legacy" ] || [ -f "$legacy" ]; then
-      rm -f "$legacy" 2>/dev/null || true
+    if [ -L "$legacy" ]; then
+      target="$(readlink "$legacy" 2>/dev/null || true)"
+      # 仅清理指向本管理目录的旧软链，避免误删用户其他方式安装的 openlist
+      if [[ "$target" == "$MANAGER_PATH" ]] || [[ "$target" == "$MANAGER_DIR/"* ]]; then
+        rm -f "$legacy" 2>/dev/null || true
+      fi
     fi
   done
+}
+
+ensure_local_bin_in_path() {
+  local local_bin="$HOME/.local/bin"
+  local zshrc="$HOME/.zshrc"
+
+  case ":$PATH:" in
+    *":$local_bin:"*) return 0 ;;
+  esac
+
+  if [ -f "$zshrc" ] && grep -Eq '(^|[:="[:space:]])(\$HOME|~)/\.local/bin([:"]|$)|\.local/bin' "$zshrc" 2>/dev/null; then
+    return 0
+  fi
+
+  {
+    echo ""
+    echo "# Added by OpenList macOS manager"
+    echo 'export PATH="$HOME/.local/bin:$PATH"'
+  } >> "$zshrc" 2>/dev/null || return 0
+
+  echo "已将 \$HOME/.local/bin 加入 $zshrc，新开终端或执行 source ~/.zshrc 后即可直接运行 openlist。"
 }
 
 warn_if_legacy_remains() {
@@ -40,7 +66,7 @@ cat > "$MANAGER_PATH" <<'EOF'
 set -u
 
 # 本地管理脚本版本（上传 GitHub 后，选「更新脚本」才会同步到别人机器）
-SCRIPT_VERSION="2026.11.27.1"
+SCRIPT_VERSION="2026.11.27.2"
 
 APP_NAME="OpenList"
 MANAGER_DIR="${OPENLIST_MANAGER_DIR:-$HOME/.openlist-manager}"
@@ -100,6 +126,19 @@ prompt_input() {
   IFS= read -r REPLY || return 1
 }
 
+prompt_secret() {
+  local prompt="$1"
+
+  REPLY=""
+  printf "%s" "$prompt"
+  if [[ -t 0 ]]; then
+    IFS= read -rs REPLY || { echo; return 1; }
+    echo
+  else
+    IFS= read -r REPLY || return 1
+  fi
+}
+
 prepare_dirs() {
   mkdir -p "$MANAGER_DIR" "$APP_DIR" "$TMP_DIR" "$DATA_DIR" "$RUN_DIR" "$LOG_DIR"
   # LaunchAgents 目录在写 plist 时再确保
@@ -135,9 +174,14 @@ asset_name() {
 }
 
 download_url() {
+  local tag="${1:-}"
   local name
   name="$(asset_name)" || return 1
-  echo "${GITHUB_RELEASES}/latest/download/${name}"
+  if [ -n "$tag" ]; then
+    echo "${GITHUB_RELEASES}/download/${tag}/${name}"
+  else
+    echo "${GITHUB_RELEASES}/latest/download/${name}"
+  fi
 }
 
 # 精确读取 scheme.http_port（OpenList 真实字段）；失败再兜底
@@ -191,7 +235,43 @@ PY
 }
 
 get_console_url() {
-  printf 'http://127.0.0.1:%s\n' "$(get_http_port)"
+  local cfg="$DATA_DIR/config.json"
+  local url=""
+
+  if [ -f "$cfg" ] && command -v python3 >/dev/null 2>&1; then
+    url="$(
+      python3 - "$cfg" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+scheme = data.get("scheme") or {}
+http_port = scheme.get("http_port", data.get("http_port", 5244))
+https_port = scheme.get("https_port", -1)
+force_https = bool(scheme.get("force_https", False))
+try:
+    http_port = int(http_port)
+except Exception:
+    http_port = 5244
+try:
+    https_port = int(https_port)
+except Exception:
+    https_port = -1
+if https_port > 0 and (force_https or http_port <= 0):
+    print(f"https://127.0.0.1:{https_port}")
+elif http_port > 0:
+    print(f"http://127.0.0.1:{http_port}")
+PY
+    )"
+  fi
+
+  if [ -n "$url" ]; then
+    printf '%s\n' "$url"
+  else
+    printf 'http://127.0.0.1:%s\n' "$(get_http_port)"
+  fi
 }
 
 normalize_version() {
@@ -247,7 +327,7 @@ get_local_version() {
   return 1
 }
 
-get_latest_version() {
+get_latest_tag() {
   local raw=""
   local http_body
   local location
@@ -267,6 +347,12 @@ get_latest_version() {
     raw="$(printf '%s\n' "$location" | grep -Eo 'tag/[^/[:space:]]+' | head -n 1 | sed 's|^tag/||')"
   fi
 
+  printf '%s\n' "$raw" | tr -d '\r'
+}
+
+get_latest_version() {
+  local raw
+  raw="$(get_latest_tag)" || return 1
   normalize_version "$raw"
 }
 
@@ -332,7 +418,7 @@ pid_command_looks_like_openlist() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
-  [[ "$cmd" == *"$APP_BIN"* ]] || [[ "$cmd" == *"/openlist"* ]] || [[ "$cmd" == *" openlist "* ]]
+  [[ "$cmd" == *"$APP_BIN"* ]] || { [[ "$cmd" == *"openlist"* ]] && [[ "$cmd" == *" server"* ]]; }
 }
 
 pid_is_openlist_server() {
@@ -433,12 +519,28 @@ rotate_logs_if_needed() {
 }
 
 show_initial_password() {
-  local initial_password
+  local start_line="${1:-0}"
+  local initial_password=""
+  local i
 
-  initial_password="$(grep -Eo 'initial password is: .*' "$LOG_PATH" 2>/dev/null | tail -n 1 | sed 's/^initial password is: //')"
-  if [ -z "$initial_password" ] && [ -f "${LOG_PATH}.1" ]; then
+  for i in 1 2 3 4 5; do
+    if [ -f "$LOG_PATH" ]; then
+      if [ "$start_line" -gt 0 ] 2>/dev/null; then
+        initial_password="$(tail -n "+$((start_line + 1))" "$LOG_PATH" 2>/dev/null | grep -Eo 'initial password is: .*' | tail -n 1 | sed 's/^initial password is: //')"
+      else
+        initial_password="$(grep -Eo 'initial password is: .*' "$LOG_PATH" 2>/dev/null | tail -n 1 | sed 's/^initial password is: //')"
+      fi
+    fi
+    if [ -n "$initial_password" ]; then
+      break
+    fi
+    sleep 1
+  done
+
+  if [ -z "$initial_password" ] && [ "$start_line" -eq 0 ] 2>/dev/null && [ -f "${LOG_PATH}.1" ]; then
     initial_password="$(grep -Eo 'initial password is: .*' "${LOG_PATH}.1" 2>/dev/null | tail -n 1 | sed 's/^initial password is: //')"
   fi
+
   if [ -n "$initial_password" ]; then
     print_msg "$GREEN" "首次启动已生成默认管理员信息："
     printf "用户名：%badmin%b\n" "$GREEN" "$NC"
@@ -465,18 +567,18 @@ offer_set_password_now() {
     return 0
   fi
 
-  prompt_input "请输入新的管理员密码: "
+  prompt_secret "请输入新的管理员密码（输入时不显示字符）: "
   new_pass="$REPLY"
   if [ -z "$new_pass" ]; then
     print_msg "$RED" "密码不能为空，已跳过设置。"
     return 1
   fi
 
-  "$APP_BIN" --data "$DATA_DIR" admin set "$new_pass" || {
+  "$APP_BIN" --data "$DATA_DIR" admin set -- "$new_pass" || {
     print_msg "$RED" "设置密码失败。"
     return 1
   }
-  print_msg "$GREEN" "管理员密码已更新为你刚输入的新密码。"
+  print_msg "$GREEN" "管理员（admin）密码已更新为你刚输入的新密码。"
   if is_running; then
     print_msg "$BLUE" "正在重启 OpenList，使新密码立即生效并清除登录封禁..."
     restart_openlist
@@ -500,19 +602,24 @@ curl_download() {
 
 verify_archive_md5() {
   local archive="$1"
-  local name expected actual
+  local tag="${2:-}"
+  local name expected actual md5_url
 
   name="$(asset_name)" || return 0
+  if [ -n "$tag" ]; then
+    md5_url="${GITHUB_RELEASES}/download/${tag}/md5.txt"
+  else
+    md5_url="${GITHUB_RELEASES}/latest/download/md5.txt"
+  fi
 
   print_msg "$BLUE" "正在校验安装包 MD5..."
-  if ! curl -fsSL -A "$CURL_UA" \
-    "${GITHUB_RELEASES}/latest/download/md5.txt" -o "$MD5_LIST_PATH"; then
+  if ! curl -fsSL -A "$CURL_UA" "$md5_url" -o "$MD5_LIST_PATH"; then
     print_msg "$YELLOW" "未能下载官方 MD5 清单，已跳过校验（仍保留体积检查）。"
     return 0
   fi
 
-  # 官方格式: <md5>  ./openlist-darwin-arm64.tar.gz
-  expected="$(grep -F "$name" "$MD5_LIST_PATH" 2>/dev/null | awk '{print $1}' | head -n 1)"
+  # 官方格式: <md5>  ./openlist-darwin-arm64.tar.gz（精确匹配文件名，避免前缀误匹配）
+  expected="$(awk -v target="$name" '{ f=$2; sub(/^\.\//, "", f); if (f == target) { print $1; exit } }' "$MD5_LIST_PATH" 2>/dev/null)"
   if [ -z "$expected" ]; then
     print_msg "$YELLOW" "MD5 清单中未找到 ${name}，已跳过校验。"
     return 0
@@ -544,20 +651,24 @@ verify_archive_md5() {
 }
 
 download_and_install() {
-  local url found_bin latest_version was_running archive_size
+  local url found_bin latest_version latest_tag was_running archive_size
   local staged_bin
 
   latest_version="${1:-}"
+  latest_tag="${2:-}"
 
   require_cmd "curl" "macOS 通常自带 curl。" || return 1
   require_cmd "tar" "macOS 通常自带 tar。" || return 1
   require_cmd "find" "macOS 通常自带 find。" || return 1
   prepare_dirs
 
-  if [ -z "$latest_version" ]; then
-    latest_version="$(get_latest_version)" || true
+  if [ -z "$latest_tag" ] && [ -z "$latest_version" ]; then
+    latest_tag="$(get_latest_tag)" || true
+    latest_version="$(normalize_version "$latest_tag")"
+  elif [ -z "$latest_version" ] && [ -n "$latest_tag" ]; then
+    latest_version="$(normalize_version "$latest_tag")"
   fi
-  url="$(download_url)" || return 1
+  url="$(download_url "$latest_tag")" || return 1
 
   if [ -z "$latest_version" ]; then
     print_msg "$RED" "未能获取 OpenList 官方最新版本信息，请稍后再试。"
@@ -592,7 +703,7 @@ download_and_install() {
     return 1
   fi
 
-  if ! verify_archive_md5 "$ARCHIVE_PATH"; then
+  if ! verify_archive_md5 "$ARCHIVE_PATH" "$latest_tag"; then
     rm -f "$ARCHIVE_PATH"
     return 1
   fi
@@ -619,6 +730,10 @@ download_and_install() {
     print_msg "$RED" "复制可执行文件失败。"
     rm -f "$staged_bin"
     rm -rf "$EXTRACT_DIR" "$ARCHIVE_PATH"
+    if [ "$was_running" -eq 1 ] && [ -x "$APP_BIN" ]; then
+      print_msg "$YELLOW" "正在恢复原 OpenList 服务..."
+      start_openlist >/dev/null 2>&1 || true
+    fi
     return 1
   fi
   chmod +x "$staged_bin"
@@ -627,6 +742,10 @@ download_and_install() {
     print_msg "$RED" "替换可执行文件失败。"
     rm -f "$staged_bin"
     rm -rf "$EXTRACT_DIR" "$ARCHIVE_PATH"
+    if [ "$was_running" -eq 1 ] && [ -x "$APP_BIN" ]; then
+      print_msg "$YELLOW" "正在恢复原 OpenList 服务..."
+      start_openlist >/dev/null 2>&1 || true
+    fi
     return 1
   fi
   xattr -dr com.apple.quarantine "$APP_BIN" 2>/dev/null || true
@@ -665,7 +784,7 @@ install_openlist() {
 }
 
 update_openlist() {
-  local local_version latest_version force_choice
+  local local_version latest_tag latest_version force_choice
 
   if [ ! -x "$APP_BIN" ]; then
     print_msg "$YELLOW" "当前未安装 OpenList，先执行安装。"
@@ -674,11 +793,12 @@ update_openlist() {
   fi
 
   local_version="$(get_local_version || true)"
-  latest_version="$(get_latest_version || true)"
+  latest_tag="$(get_latest_tag || true)"
+  latest_version="$(normalize_version "$latest_tag")"
 
   if [ -z "$local_version" ]; then
     print_msg "$YELLOW" "未能识别当前本地版本，将直接尝试更新。"
-    download_and_install "$latest_version"
+    download_and_install "$latest_version" "$latest_tag"
     return
   fi
 
@@ -692,7 +812,7 @@ update_openlist() {
 
   if is_version_newer "$latest_version" "$local_version"; then
     print_msg "$YELLOW" "检测到官方有更新，正在升级..."
-    download_and_install "$latest_version"
+    download_and_install "$latest_version" "$latest_tag"
     return
   fi
 
@@ -705,10 +825,20 @@ update_openlist() {
   force_choice="$REPLY"
   if [[ "$force_choice" = "y" || "$force_choice" = "Y" ]]; then
     print_msg "$YELLOW" "正在强制重新安装 $latest_version ..."
-    download_and_install "$latest_version"
+    download_and_install "$latest_version" "$latest_tag"
   else
     print_msg "$BLUE" "已跳过强制重装。"
   fi
+}
+
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//\'/&apos;}"
+  printf '%s' "$s"
 }
 
 # run_at_load / keep_alive: 字符串 true 或 false（写入 plist 布尔）
@@ -716,6 +846,7 @@ write_plist() {
   local run_at_load="${1:-false}"
   local keep_alive="${2:-false}"
   local run_xml keep_xml
+  local xml_label xml_bin xml_data xml_log
 
   prepare_dirs
   mkdir -p "$(dirname "$PLIST_PATH")"
@@ -731,18 +862,23 @@ write_plist() {
     keep_xml="<false/>"
   fi
 
+  xml_label="$(xml_escape "$LAUNCH_LABEL")"
+  xml_bin="$(xml_escape "$APP_BIN")"
+  xml_data="$(xml_escape "$DATA_DIR")"
+  xml_log="$(xml_escape "$LOG_PATH")"
+
   cat > "$PLIST_PATH" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${LAUNCH_LABEL}</string>
+  <string>${xml_label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$APP_BIN</string>
+    <string>${xml_bin}</string>
     <string>--data</string>
-    <string>$DATA_DIR</string>
+    <string>${xml_data}</string>
     <string>server</string>
   </array>
   <key>RunAtLoad</key>
@@ -750,9 +886,9 @@ write_plist() {
   <key>KeepAlive</key>
   ${keep_xml}
   <key>StandardOutPath</key>
-  <string>$LOG_PATH</string>
+  <string>${xml_log}</string>
   <key>StandardErrorPath</key>
-  <string>$LOG_PATH</string>
+  <string>${xml_log}</string>
 </dict>
 </plist>
 PLIST
@@ -810,11 +946,11 @@ start_openlist() {
   local first_run
   local running_pid
   local console_url
+  local log_lines_before=0
 
   require_installed || return 1
   prepare_dirs
   cleanup_stale_pid
-  rotate_logs_if_needed
   first_run=0
   console_url="$(get_console_url)"
 
@@ -827,6 +963,13 @@ start_openlist() {
     print_msg "$YELLOW" "OpenList 已在运行。"
     printf "访问地址：%b%s%b\n" "$BLUE" "$console_url" "$NC"
     return 0
+  fi
+
+  # 仅在服务未运行时轮转日志，避免运行中 launchd 仍向旧 inode 写入
+  rotate_logs_if_needed
+  if [ "$first_run" -eq 1 ] && [ -f "$LOG_PATH" ]; then
+    log_lines_before="$(wc -l < "$LOG_PATH" | tr -d '[:space:]')"
+    log_lines_before="${log_lines_before:-0}"
   fi
 
   if is_autostart_configured; then
@@ -856,8 +999,7 @@ start_openlist() {
     printf "访问地址：%b%s%b\n" "$BLUE" "$console_url" "$NC"
     printf "进程 PID：%b%s%b\n" "$GREEN" "$running_pid" "$NC"
     if [ "$first_run" -eq 1 ]; then
-      sleep 1
-      show_initial_password
+      show_initial_password "$log_lines_before"
       offer_set_password_now
     fi
   else
@@ -987,8 +1129,15 @@ show_status() {
 
   running_pid="$(get_running_pid 2>/dev/null || true)"
   if [ -n "$running_pid" ]; then
+    local launchd_pid manage_mode
+    launchd_pid="$(get_launchd_pid 2>/dev/null || true)"
+    if [ -n "$launchd_pid" ] && [ "$launchd_pid" = "$running_pid" ]; then
+      manage_mode="launchd"
+    else
+      manage_mode="独立进程 / nohup"
+    fi
     printf "运行状态：%b运行中%b\n" "$GREEN" "$NC"
-    printf "托管方式：%blaunchd%b\n" "$BLUE" "$NC"
+    printf "托管方式：%b%s%b\n" "$BLUE" "$manage_mode" "$NC"
     printf "访问地址：%b%s%b\n" "$BLUE" "$console_url" "$NC"
     printf "监听端口：%b%s%b\n" "$BLUE" "$(get_http_port)" "$NC"
     printf "进程 PID：%b%s%b\n" "$GREEN" "$running_pid" "$NC"
@@ -1142,13 +1291,13 @@ password_menu() {
       fi
       ;;
     2)
-      prompt_input "请输入新的管理员密码: "
+      prompt_secret "请输入新的管理员密码（输入时不显示字符）: "
       new_pass="$REPLY"
       if [ -z "$new_pass" ]; then
         print_msg "$YELLOW" "密码为空，已取消修改。"
         return 0
       fi
-      "$APP_BIN" --data "$DATA_DIR" admin set "$new_pass" || {
+      "$APP_BIN" --data "$DATA_DIR" admin set -- "$new_pass" || {
         print_msg "$RED" "设置密码失败。"
         return 1
       }
@@ -1278,21 +1427,23 @@ full_uninstall() {
   launchctl_bootout
   rm -f "$PLIST_PATH"
   remove_entry
-  rm -rf "$MANAGER_DIR" "$HOME/Library/Application Support/OpenList" "$HOME/Library/Logs/OpenList"
+  rm -rf "$MANAGER_DIR" "$DATA_DIR" "$RUN_DIR" "$LOG_DIR"
+  if [ "$(dirname "$DATA_DIR")" = "$HOME/Library/Application Support/OpenList" ]; then
+    rmdir "$HOME/Library/Application Support/OpenList" 2>/dev/null || true
+  fi
   print_msg "$GREEN" "OpenList 已彻底卸载完成。"
   exit 0
 }
 
 update_script() {
-  local temp_installer
+  local temp_installer remote_ver force_choice
 
   require_cmd "curl" "macOS 通常自带 curl。" || return 1
   prepare_dirs
   temp_installer="$TMP_DIR/install_openlist_mac.sh"
 
   print_msg "$BLUE" "正在从 GitHub 获取最新脚本..."
-  print_msg "$YELLOW" "注意：若远程仓库尚未同步本次修复，更新后可能覆盖本地改进。"
-  if ! curl -fsSL -A "$CURL_UA" "$INSTALLER_URL" -o "$temp_installer"; then
+  if ! curl -fsSL -A "$CURL_UA" -H "Cache-Control: no-cache" "$INSTALLER_URL" -o "$temp_installer"; then
     print_msg "$RED" "下载安装脚本失败。"
     return 1
   fi
@@ -1300,6 +1451,42 @@ update_script() {
     print_msg "$RED" "下载的安装脚本为空。"
     return 1
   fi
+
+  remote_ver="$(sed -n 's/^SCRIPT_VERSION="\([^"]*\)"/\1/p' "$temp_installer" | head -n 1)"
+  if [ -n "$remote_ver" ]; then
+    printf "本地脚本版本：%b%s%b\n" "$BLUE" "$SCRIPT_VERSION" "$NC"
+    printf "远端脚本版本：%b%s%b\n" "$BLUE" "$remote_ver" "$NC"
+
+    if [ "$remote_ver" = "$SCRIPT_VERSION" ]; then
+      print_msg "$GREEN" "当前管理脚本已是最新版（$SCRIPT_VERSION）。"
+      if [[ ! -t 0 ]]; then
+        rm -f "$temp_installer"
+        return 0
+      fi
+      prompt_input "是否强制重新覆盖本地脚本？(Y/N，默认为N): "
+      force_choice="$REPLY"
+      if [[ "$force_choice" != "y" && "$force_choice" != "Y" ]]; then
+        rm -f "$temp_installer"
+        print_msg "$BLUE" "已跳过覆盖。"
+        return 0
+      fi
+    elif is_version_newer "$SCRIPT_VERSION" "$remote_ver"; then
+      print_msg "$YELLOW" "远端版本（$remote_ver）低于本地版本（$SCRIPT_VERSION），可能是 GitHub 缓存尚未刷新。"
+      if [[ ! -t 0 ]]; then
+        rm -f "$temp_installer"
+        print_msg "$BLUE" "非交互环境，已跳过降级覆盖。"
+        return 0
+      fi
+      prompt_input "是否仍要使用远端版本覆盖本地脚本？(Y/N，默认为N): "
+      force_choice="$REPLY"
+      if [[ "$force_choice" != "y" && "$force_choice" != "Y" ]]; then
+        rm -f "$temp_installer"
+        print_msg "$BLUE" "已取消覆盖。"
+        return 0
+      fi
+    fi
+  fi
+
   chmod +x "$temp_installer"
 
   print_msg "$BLUE" "正在更新本地脚本..."
@@ -1382,10 +1569,6 @@ chmod +x "$MANAGER_PATH"
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$MANAGER_PATH" "$HOME/.local/bin/openlist"
 
-if [ -w /usr/local/bin ] 2>/dev/null; then
-  ln -sfn "$MANAGER_PATH" /usr/local/bin/openlist 2>/dev/null || true
-fi
-
 cat > "$HOME/openlist_manager.sh" <<'WRAP'
 #!/bin/zsh
 
@@ -1404,6 +1587,7 @@ WRAP
 chmod +x "$HOME/openlist_manager.sh"
 
 remove_legacy_entry
+ensure_local_bin_in_path
 warn_if_legacy_remains
 
 echo "OpenList 管理脚本已安装/更新："
