@@ -37,7 +37,7 @@ $MenuScriptContent = @'
 $ErrorActionPreference = 'Continue'
 
 # 本地管理脚本版本（上传 GitHub 后，选「更新脚本」才会同步到别人机器）
-$ScriptVersion = "2026.12.28.1"
+$ScriptVersion = "2026.12.28.2"
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -66,6 +66,8 @@ $DataDir = if ($env:OPENLIST_DATA_DIR) { $env:OPENLIST_DATA_DIR } else { Join-Pa
 $RunDir = if ($env:OPENLIST_RUN_DIR) { $env:OPENLIST_RUN_DIR } else { Join-Path $LocalOpenListRoot 'run' }
 $LogDir = if ($env:OPENLIST_LOG_DIR) { $env:OPENLIST_LOG_DIR } else { Join-Path $LocalOpenListRoot 'logs' }
 $LogPath = Join-Path $LogDir 'openlist.log'
+$RuntimeLogDir = Join-Path $DataDir 'log'
+$RuntimeLogPath = Join-Path $RuntimeLogDir 'log.log'
 $PidPath = Join-Path $RunDir 'openlist.pid'
 
 $AutostartFlag = if ($env:OPENLIST_AUTOSTART_FLAG) { $env:OPENLIST_AUTOSTART_FLAG } else { Join-Path $ManagerDir 'autostart.on' }
@@ -371,6 +373,14 @@ function Get-LocalVersion {
     return ""
 }
 
+function Get-CachedLocalVersion {
+    if (Test-Path -LiteralPath $VersionFile) {
+        $fileVer = Normalize-Version (Get-Content -LiteralPath $VersionFile -Raw -ErrorAction SilentlyContinue)
+        if ($fileVer) { return $fileVer }
+    }
+    return (Get-LocalVersion)
+}
+
 function Get-LatestTag {
     $headers = @{
         'User-Agent' = $UserAgent
@@ -498,17 +508,21 @@ function Find-OpenListServerPids {
     }
 
     if ($list) {
+        $listenPid = Find-PidByListenPort
         foreach ($item in $list) {
             $exePath = "$($item.ExecutablePath)"
             $cmdLine = "$($item.CommandLine)"
+            $pidVal = [int]$item.ProcessId
             $isTarget = $false
             if ($exePath -and $exePath.Equals($AppBin, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $isTarget = $true
             } elseif ($cmdLine -and ($cmdLine -imatch '\sserver(\s|$)')) {
                 $isTarget = $true
+            } elseif ((-not $exePath) -and (-not $cmdLine) -and $listenPid -and ($pidVal -eq $listenPid)) {
+                # 跨权限层级查询时 WMI 的 ExecutablePath/CommandLine 可能为空，结合监听端口兜底
+                $isTarget = $true
             }
             if ($isTarget) {
-                $pidVal = [int]$item.ProcessId
                 if ($pidVal -gt 0 -and -not $pids.Contains($pidVal)) {
                     $pids.Add($pidVal)
                 }
@@ -609,6 +623,7 @@ function Invoke-LogRotationIfNeeded {
 function Show-InitialPassword {
     param([int]$StartLine = 0)
     $initialPassword = ""
+    $serverStarted = $false
 
     for ($i = 1; $i -le 6; $i++) {
         if (Test-Path -LiteralPath $LogPath) {
@@ -623,10 +638,13 @@ function Show-InitialPassword {
                     if ($line -match 'initial password is:\s*(.+)$') {
                         $initialPassword = $Matches[1].Trim()
                     }
+                    if ($line -match 'start HTTP server') {
+                        $serverStarted = $true
+                    }
                 }
             } catch {}
         }
-        if ($initialPassword) { break }
+        if ($initialPassword -or ($serverStarted -and $i -ge 2)) { break }
         Start-Sleep -Seconds 1
     }
 
@@ -648,15 +666,16 @@ function Show-InitialPassword {
         Write-Host -NoNewline "初始密码："
         Write-Host $initialPassword -ForegroundColor Green
     } else {
-        Write-Msg 'Yellow' "没有从日志里成功提取到初始密码。"
-        Write-Msg 'Cyan' "你可以在主菜单使用“密码管理”来随机生成或手动设置密码。"
+        Write-Msg 'Cyan' "说明：新版 OpenList 首次启动默认不生成随机初始密码（改为网页初始化向导）。"
+        Write-Msg 'Cyan' "你可以在下方直接为默认管理员 admin 设置密码（设置后直接登录，不再弹初始化向导），"
+        Write-Msg 'Cyan' "也可以选择 N 跳过，稍后打开网页控制台时自行设置管理员用户名和密码。"
     }
 }
 
 function Invoke-OpenListAdminSet {
     param([Parameter(Mandatory = $true)][string]$Password)
 
-    # 通过 ProcessStartInfo 精确传参，避免 PowerShell 对 -- 或引号的转义问题
+    # 通过 ProcessStartInfo 精确传参，并注入 OPENLIST_ADMIN_PASSWORD（兼容 OpenList v4.2+ 首次未创建 admin 时自动初始化）
     $escapedData = ($DataDir.TrimEnd('\')) -replace '(\\*)"', '$1$1\"'
     $escapedData = $escapedData -replace '(\\+)$', '$1$1'
     $escapedPass = $Password -replace '(\\*)"', '$1$1\"'
@@ -664,7 +683,7 @@ function Invoke-OpenListAdminSet {
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $AppBin
-    $psi.Arguments = "--data `"$escapedData`" admin set -- `"$escapedPass`""
+    $psi.Arguments = "--data `"$escapedData`" --log-std admin set -- `"$escapedPass`""
     $psi.WorkingDirectory = $AppDir
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
@@ -672,14 +691,58 @@ function Invoke-OpenListAdminSet {
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $psi.EnvironmentVariables['OPENLIST_ADMIN_PASSWORD'] = $Password
 
     $proc = [System.Diagnostics.Process]::Start($psi)
     $stdout = $proc.StandardOutput.ReadToEnd()
     $stderr = $proc.StandardError.ReadToEnd()
     $proc.WaitForExit()
-    if ($stdout) { Write-Host $stdout.TrimEnd() }
-    if ($stderr) { Write-Host $stderr.TrimEnd() }
-    return ($proc.ExitCode -eq 0)
+    $combined = "$stdout`n$stderr"
+
+    if ($proc.ExitCode -ne 0 -or ($combined -match 'failed (get|update) admin user') -or ($combined -notmatch 'admin user has been updated:')) {
+        if ($stdout) { Write-Host $stdout.TrimEnd() }
+        if ($stderr) { Write-Host $stderr.TrimEnd() }
+        return $false
+    }
+    return $true
+}
+
+function Invoke-OpenListAdminRandom {
+    $escapedData = ($DataDir.TrimEnd('\')) -replace '(\\*)"', '$1$1\"'
+    $escapedData = $escapedData -replace '(\\+)$', '$1$1'
+    # 若尚未初始化 admin，先通过 OPENLIST_ADMIN_PASSWORD 触发 initAdmin，再由 admin random 覆盖为随机密码
+    $seed = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $AppBin
+    $psi.Arguments = "--data `"$escapedData`" --log-std admin random"
+    $psi.WorkingDirectory = $AppDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $psi.EnvironmentVariables['OPENLIST_ADMIN_PASSWORD'] = $seed
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    $combined = "$stdout`n$stderr"
+
+    if ($proc.ExitCode -ne 0 -or ($combined -match 'failed (get|update) admin user') -or ($combined -notmatch 'admin user has been updated:')) {
+        if ($stdout) { Write-Host $stdout.TrimEnd() }
+        if ($stderr) { Write-Host $stderr.TrimEnd() }
+        return $false
+    }
+
+    $userLine = ($combined -split "`r?`n" | Where-Object { $_ -match '^username:\s*' } | Select-Object -Last 1)
+    $passLine = ($combined -split "`r?`n" | Where-Object { $_ -match '^password:\s*' } | Select-Object -Last 1)
+    Write-Msg 'Green' "已为管理员生成新随机密码："
+    if ($userLine) { Write-Host $userLine -ForegroundColor Green }
+    if ($passLine) { Write-Host $passLine -ForegroundColor Green }
+    return $true
 }
 
 function Offer-SetPasswordNow {
@@ -700,16 +763,24 @@ function Offer-SetPasswordNow {
         return
     }
 
-    if (-not (Invoke-OpenListAdminSet -Password $newPass)) {
-        Write-Msg 'Red' "设置密码失败。"
+    $wasRunning = Test-IsRunning
+    if ($wasRunning) {
+        # 先停止服务再写 SQLite，避免 Windows 下并发写锁及内存缓存不一致
+        Stop-OpenList -Quiet
+    }
+
+    $ok = Invoke-OpenListAdminSet -Password $newPass
+    if ($wasRunning) {
+        Write-Msg 'Cyan' "正在重新启动 OpenList，使配置立即生效..."
+        $null = Start-OpenList -Quiet -NonInteractive
+    }
+
+    if (-not $ok) {
+        Write-Msg 'Red' "设置密码失败，请稍后在菜单使用「密码管理」或在网页控制台完成初始化。"
         return
     }
 
-    Write-Msg 'Green' "管理员（admin）密码已更新为你刚输入的新密码。"
-    if (Test-IsRunning) {
-        Write-Msg 'Cyan' "正在重启 OpenList，使新密码立即生效并清除登录封禁..."
-        Restart-OpenList
-    }
+    Write-Msg 'Green' "管理员（admin）密码已设置成功，打开网页控制台后可直接用 admin 登录。"
 }
 
 function Download-FileWithFallback {
@@ -998,7 +1069,7 @@ function Download-AndInstall {
 
 function Install-OpenList {
     if (Test-Path -LiteralPath $AppBin) {
-        Write-Msg 'Yellow' "已检测到 OpenList，若需覆盖升级请使用“更新 OpenList”。"
+        Write-Msg 'Yellow' "已检测到 OpenList，若需覆盖升级请使用「更新 OpenList」。"
         return
     }
 
@@ -1054,15 +1125,24 @@ function Update-OpenList {
 }
 
 function Wait-ForRunningPid {
-    param([int]$Seconds = 12)
+    param([int]$Seconds = 15)
+    $fallbackPid = $null
     for ($i = 0; $i -lt $Seconds; $i++) {
         Start-Sleep -Seconds 1
+        # 优先等监听端口就绪，确保 HTTP 服务与数据库已完成初始化
+        $listenPid = Find-PidByListenPort
+        if ($listenPid) {
+            return $listenPid
+        }
         $found = Get-RunningPid
         if ($found) {
-            return $found
+            $fallbackPid = $found
+            if ($i -ge 4 -and (Test-Path -LiteralPath (Join-Path $DataDir 'config.json'))) {
+                return $found
+            }
         }
     }
-    return $null
+    return $fallbackPid
 }
 
 function Start-BackgroundProcess {
@@ -1212,6 +1292,20 @@ function Stop-OpenList {
     $portPid = Find-PidByListenPort
     if ($portPid) {
         try { Stop-Process -Id $portPid -Force -ErrorAction SilentlyContinue } catch {}
+        Start-Sleep -Milliseconds 300
+    }
+
+    $remaining = @()
+    foreach ($p in $targetPids) {
+        if (Get-Process -Id $p -ErrorAction SilentlyContinue) {
+            $remaining += $p
+        }
+    }
+    if ($remaining.Count -gt 0) {
+        if (-not $Quiet) {
+            Write-Msg 'Red' "停止失败，进程仍存活 (PID $($remaining -join ', '))。若 OpenList 曾以管理员身份启动，请以管理员身份打开终端后再停止。"
+        }
+        return
     }
 
     Remove-Item -LiteralPath $PidPath -Force -ErrorAction SilentlyContinue
@@ -1388,7 +1482,7 @@ function Show-MenuSummary {
     $auto = "关"
 
     if (Test-Path -LiteralPath $AppBin) {
-        $v = Get-LocalVersion
+        $v = Get-CachedLocalVersion
         $ver = if ($v) { $v } else { "未知" }
     }
 
@@ -1418,59 +1512,105 @@ function Show-MenuSummary {
 }
 
 function Open-Console {
-    $consoleUrl = Get-ConsoleUrl
-
     if (-not (Get-RunningPid)) {
         Write-Msg 'Yellow' "OpenList 尚未运行，正在自动启动..."
         if (-not (Start-OpenList)) { return }
     }
 
+    $consoleUrl = Get-ConsoleUrl
+    $opened = $false
+    $lastErr = ""
+
     try {
-        Start-Process $consoleUrl
+        Start-Process -FilePath $consoleUrl -ErrorAction Stop
+        $opened = $true
+    } catch {
+        $lastErr = $_.Exception.Message
+        try {
+            Start-Process -FilePath 'explorer.exe' -ArgumentList $consoleUrl -ErrorAction Stop
+            $opened = $true
+        } catch {
+            $lastErr = $_.Exception.Message
+        }
+    }
+
+    if ($opened) {
         Write-Msg 'Green' "已使用默认浏览器打开 OpenList 控制台。"
         Write-Host -NoNewline "地址："
         Write-Host $consoleUrl -ForegroundColor Cyan
-        Write-Msg 'Cyan' "如果忘记管理员密码，可回菜单使用“密码管理”。"
-    } catch {
+        Write-Msg 'Cyan' "如果忘记管理员密码，可回菜单使用「密码管理」。"
+    } else {
         Write-Msg 'Red' "无法自动打开浏览器，请手动访问：$consoleUrl"
+        if ($lastErr) {
+            Write-Msg 'Yellow' "原因：$lastErr"
+        }
+    }
+}
+
+function Open-LogFile {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        Write-Msg 'Yellow' "日志文件尚不存在：$FilePath"
+        return
+    }
+    try {
+        Start-Process -FilePath $FilePath -ErrorAction Stop
+    } catch {
+        # 全新 Windows 默认未给 .log 绑定打开方式，回退记事本
+        try {
+            Start-Process -FilePath 'notepad.exe' -ArgumentList "`"$FilePath`"" -ErrorAction Stop
+        } catch {
+            Write-Msg 'Red' "无法打开日志文件：$FilePath"
+        }
     }
 }
 
 function Show-Logs {
     Ensure-Dirs
-    Write-Host "1. 查看最近 50 行日志"
-    Write-Host "2. 查看最近 200 行日志"
-    Write-Host "3. 在资源管理器中打开日志目录"
-    Write-Host "4. 用系统默认程序打开日志文件"
+    $primaryLog = if (Test-Path -LiteralPath $RuntimeLogPath) { $RuntimeLogPath } else { $LogPath }
+
+    Write-Host "1. 查看最近 50 行运行日志"
+    Write-Host "2. 查看最近 200 行运行日志"
+    Write-Host "3. 查看启动日志（openlist.log）"
+    Write-Host "4. 在资源管理器中打开日志目录"
+    Write-Host "5. 用默认程序/记事本打开日志文件"
     Write-Host "0. 返回主菜单"
-    $choice = Read-UserInput "请选择(0/1/2/3/4，默认为1): "
+    $choice = Read-UserInput "请选择(0/1/2/3/4/5，默认为1): "
 
     switch ($choice) {
         { $_ -eq "" -or $_ -eq "1" } {
-            if (Test-Path -LiteralPath $LogPath) {
+            if (Test-Path -LiteralPath $primaryLog) {
+                Write-Msg 'Cyan' "日志路径：$primaryLog"
                 Write-Host ""
-                Get-Content -LiteralPath $LogPath -Tail 50 -Encoding UTF8
+                Get-Content -LiteralPath $primaryLog -Tail 50 -Encoding UTF8
             } else {
-                Write-Msg 'Yellow' "日志文件尚不存在：$LogPath"
+                Write-Msg 'Yellow' "日志文件尚不存在：$primaryLog"
             }
         }
         "2" {
-            if (Test-Path -LiteralPath $LogPath) {
+            if (Test-Path -LiteralPath $primaryLog) {
+                Write-Msg 'Cyan' "日志路径：$primaryLog"
                 Write-Host ""
-                Get-Content -LiteralPath $LogPath -Tail 200 -Encoding UTF8
+                Get-Content -LiteralPath $primaryLog -Tail 200 -Encoding UTF8
             } else {
-                Write-Msg 'Yellow' "日志文件尚不存在：$LogPath"
+                Write-Msg 'Yellow' "日志文件尚不存在：$primaryLog"
             }
         }
         "3" {
-            try { Start-Process 'explorer.exe' -ArgumentList $LogDir } catch { Write-Msg 'Red' "无法打开日志目录。" }
+            if (Test-Path -LiteralPath $LogPath) {
+                Write-Msg 'Cyan' "日志路径：$LogPath"
+                Write-Host ""
+                Get-Content -LiteralPath $LogPath -Tail 100 -Encoding UTF8
+            } else {
+                Write-Msg 'Yellow' "启动日志尚不存在：$LogPath"
+            }
         }
         "4" {
-            if (Test-Path -LiteralPath $LogPath) {
-                try { Start-Process $LogPath } catch { Write-Msg 'Red' "无法打开日志文件。" }
-            } else {
-                Write-Msg 'Yellow' "日志文件尚不存在：$LogPath"
-            }
+            $openDir = if (Test-Path -LiteralPath $RuntimeLogDir) { $RuntimeLogDir } else { $LogDir }
+            try { Start-Process -FilePath 'explorer.exe' -ArgumentList $openDir -ErrorAction Stop } catch { Write-Msg 'Red' "无法打开日志目录。" }
+        }
+        "5" {
+            Open-LogFile -FilePath $primaryLog
         }
         "0" { return }
         default { Write-Msg 'Red' "无效选择。" }
@@ -1495,14 +1635,18 @@ function Show-PasswordMenu {
             return
         }
         "1" {
-            & $AppBin --data $DataDir admin random
-            if ($LASTEXITCODE -ne 0) {
+            $wasRunning = Test-IsRunning
+            if ($wasRunning) {
+                Stop-OpenList -Quiet
+            }
+            $ok = Invoke-OpenListAdminRandom
+            if ($wasRunning) {
+                Write-Msg 'Cyan' "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
+                $null = Start-OpenList -Quiet -NonInteractive
+            }
+            if (-not $ok) {
                 Write-Msg 'Red' "随机密码生成失败。"
                 return
-            }
-            if (Test-IsRunning) {
-                Write-Msg 'Cyan' "正在重启 OpenList，使新密码立即生效并清除登录封禁..."
-                Restart-OpenList
             }
         }
         "2" {
@@ -1511,15 +1655,20 @@ function Show-PasswordMenu {
                 Write-Msg 'Yellow' "密码为空，已取消修改。"
                 return
             }
-            if (-not (Invoke-OpenListAdminSet -Password $newPass)) {
+            $wasRunning = Test-IsRunning
+            if ($wasRunning) {
+                Stop-OpenList -Quiet
+            }
+            $ok = Invoke-OpenListAdminSet -Password $newPass
+            if ($wasRunning) {
+                Write-Msg 'Cyan' "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
+                $null = Start-OpenList -Quiet -NonInteractive
+            }
+            if (-not $ok) {
                 Write-Msg 'Red' "设置密码失败。"
                 return
             }
             Write-Msg 'Green' "管理员（admin）密码已重置。"
-            if (Test-IsRunning) {
-                Write-Msg 'Cyan' "正在重启 OpenList，使新密码立即生效并清除登录封禁..."
-                Restart-OpenList
-            }
         }
         default {
             Write-Msg 'Red' "无效选择。"
@@ -1544,7 +1693,7 @@ function Invoke-OfficialCommand {
         }
         { $_ -in @('clear-logs', 'login-help') } {
             Write-Msg 'Yellow' "这个脚本已移除该功能：$first"
-            Write-Msg 'Cyan' "如需查看日志，可在菜单使用“查看日志”。"
+            Write-Msg 'Cyan' "如需查看日志，可在菜单使用「查看日志」。"
             exit 1
         }
     }

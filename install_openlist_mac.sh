@@ -66,7 +66,7 @@ cat > "$MANAGER_PATH" <<'EOF'
 set -u
 
 # 本地管理脚本版本（上传 GitHub 后，选「更新脚本」才会同步到别人机器）
-SCRIPT_VERSION="2026.11.27.2"
+SCRIPT_VERSION="2026.12.28.2"
 
 APP_NAME="OpenList"
 MANAGER_DIR="${OPENLIST_MANAGER_DIR:-$HOME/.openlist-manager}"
@@ -82,6 +82,8 @@ DATA_DIR="${OPENLIST_DATA_DIR:-$HOME/Library/Application Support/OpenList/data}"
 RUN_DIR="${OPENLIST_RUN_DIR:-$HOME/Library/Application Support/OpenList/run}"
 LOG_DIR="${OPENLIST_LOG_DIR:-$HOME/Library/Logs/OpenList}"
 LOG_PATH="$LOG_DIR/openlist.log"
+RUNTIME_LOG_DIR="$DATA_DIR/log"
+RUNTIME_LOG_PATH="$RUNTIME_LOG_DIR/log.log"
 PID_PATH="$RUN_DIR/openlist.pid"
 PLIST_PATH="${OPENLIST_PLIST_PATH:-$HOME/Library/LaunchAgents/com.openlist.server.plist}"
 # 开机自启开关（与是否用 launchd 管进程分开：日常启停一律走 launchd）
@@ -521,17 +523,22 @@ rotate_logs_if_needed() {
 show_initial_password() {
   local start_line="${1:-0}"
   local initial_password=""
-  local i
+  local server_started=0
+  local i segment
 
   for i in 1 2 3 4 5; do
     if [ -f "$LOG_PATH" ]; then
       if [ "$start_line" -gt 0 ] 2>/dev/null; then
-        initial_password="$(tail -n "+$((start_line + 1))" "$LOG_PATH" 2>/dev/null | grep -Eo 'initial password is: .*' | tail -n 1 | sed 's/^initial password is: //')"
+        segment="$(tail -n "+$((start_line + 1))" "$LOG_PATH" 2>/dev/null || true)"
       else
-        initial_password="$(grep -Eo 'initial password is: .*' "$LOG_PATH" 2>/dev/null | tail -n 1 | sed 's/^initial password is: //')"
+        segment="$(cat "$LOG_PATH" 2>/dev/null || true)"
+      fi
+      initial_password="$(printf '%s\n' "$segment" | grep -Eo 'initial password is: .*' | tail -n 1 | sed 's/^initial password is: //')"
+      if printf '%s\n' "$segment" | grep -Fq 'start HTTP server'; then
+        server_started=1
       fi
     fi
-    if [ -n "$initial_password" ]; then
+    if [ -n "$initial_password" ] || { [ "$server_started" -eq 1 ] && [ "$i" -ge 2 ]; }; then
       break
     fi
     sleep 1
@@ -546,13 +553,49 @@ show_initial_password() {
     printf "用户名：%badmin%b\n" "$GREEN" "$NC"
     printf "初始密码：%b%s%b\n" "$GREEN" "$initial_password" "$NC"
   else
-    print_msg "$YELLOW" "没有从日志里成功提取到初始密码。"
-    print_msg "$BLUE" "你可以在主菜单使用“密码管理”来随机生成或手动设置密码。"
+    print_msg "$BLUE" "说明：新版 OpenList 首次启动默认不生成随机初始密码（改为网页初始化向导）。"
+    print_msg "$BLUE" "你可以在下方直接为默认管理员 admin 设置密码（设置后直接登录，不再弹初始化向导），"
+    print_msg "$BLUE" "也可以选择 N 跳过，稍后打开网页控制台时自行设置管理员用户名和密码。"
   fi
 }
 
+openlist_admin_set() {
+  local new_pass="$1"
+  local out rc
+
+  # 注入 OPENLIST_ADMIN_PASSWORD，兼容 OpenList v4.2+ 尚未创建 admin 时自动初始化
+  out="$(OPENLIST_ADMIN_PASSWORD="$new_pass" "$APP_BIN" --data "$DATA_DIR" --log-std admin set -- "$new_pass" 2>&1)"
+  rc=$?
+
+  if [ "$rc" -ne 0 ] || printf '%s\n' "$out" | grep -Eq 'failed (get|update) admin user' || ! printf '%s\n' "$out" | grep -Fq 'admin user has been updated:'; then
+    [ -n "$out" ] && printf '%s\n' "$out"
+    return 1
+  fi
+  return 0
+}
+
+openlist_admin_random() {
+  local seed out rc user_line pass_line
+
+  seed="init_$(date +%s)_$$"
+  out="$(OPENLIST_ADMIN_PASSWORD="$seed" "$APP_BIN" --data "$DATA_DIR" --log-std admin random 2>&1)"
+  rc=$?
+
+  if [ "$rc" -ne 0 ] || printf '%s\n' "$out" | grep -Eq 'failed (get|update) admin user' || ! printf '%s\n' "$out" | grep -Fq 'admin user has been updated:'; then
+    [ -n "$out" ] && printf '%s\n' "$out"
+    return 1
+  fi
+
+  user_line="$(printf '%s\n' "$out" | grep -E '^username:[[:space:]]*' | tail -n 1)"
+  pass_line="$(printf '%s\n' "$out" | grep -E '^password:[[:space:]]*' | tail -n 1)"
+  print_msg "$GREEN" "已为管理员生成新随机密码："
+  [ -n "$user_line" ] && printf "%b%s%b\n" "$GREEN" "$user_line" "$NC"
+  [ -n "$pass_line" ] && printf "%b%s%b\n" "$GREEN" "$pass_line" "$NC"
+  return 0
+}
+
 offer_set_password_now() {
-  local choice new_pass
+  local choice new_pass was_running=0 ok=0
 
   # 非交互环境不要读 stdin，避免把后续脚本/管道内容当密码
   if [[ ! -t 0 ]]; then
@@ -574,15 +617,26 @@ offer_set_password_now() {
     return 1
   fi
 
-  "$APP_BIN" --data "$DATA_DIR" admin set -- "$new_pass" || {
-    print_msg "$RED" "设置密码失败。"
-    return 1
-  }
-  print_msg "$GREEN" "管理员（admin）密码已更新为你刚输入的新密码。"
   if is_running; then
-    print_msg "$BLUE" "正在重启 OpenList，使新密码立即生效并清除登录封禁..."
-    restart_openlist
+    was_running=1
+    stop_openlist >/dev/null 2>&1 || true
   fi
+
+  if openlist_admin_set "$new_pass"; then
+    ok=1
+  fi
+
+  if [ "$was_running" -eq 1 ]; then
+    print_msg "$BLUE" "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
+    start_openlist >/dev/null 2>&1 || true
+  fi
+
+  if [ "$ok" -ne 1 ]; then
+    print_msg "$RED" "设置密码失败，请稍后在菜单使用「密码管理」或在网页控制台完成初始化。"
+    return 1
+  fi
+
+  print_msg "$GREEN" "管理员（admin）密码已设置成功，打开网页控制台后可直接用 admin 登录。"
 }
 
 curl_download() {
@@ -1214,42 +1268,65 @@ open_console() {
 }
 
 view_logs() {
-  local choice
+  local choice primary_log open_dir
 
   prepare_dirs
-  echo "1. 查看最近 50 行日志"
-  echo "2. 查看最近 200 行日志"
-  echo "3. 在 Finder 中打开日志目录"
-  echo "4. 用系统默认程序打开日志文件"
+  if [ -f "$RUNTIME_LOG_PATH" ]; then
+    primary_log="$RUNTIME_LOG_PATH"
+  else
+    primary_log="$LOG_PATH"
+  fi
+
+  echo "1. 查看最近 50 行运行日志"
+  echo "2. 查看最近 200 行运行日志"
+  echo "3. 查看启动日志（openlist.log）"
+  echo "4. 在 Finder 中打开日志目录"
+  echo "5. 用系统默认程序打开日志文件"
   echo "0. 返回主菜单"
-  prompt_input "请选择(0/1/2/3/4，默认为1): "
+  prompt_input "请选择(0/1/2/3/4/5，默认为1): "
   choice="$REPLY"
 
   case "$choice" in
     ""|1)
-      if [ -f "$LOG_PATH" ]; then
+      if [ -f "$primary_log" ]; then
+        print_msg "$BLUE" "日志路径：$primary_log"
         echo
-        tail -n 50 "$LOG_PATH"
+        tail -n 50 "$primary_log"
       else
-        print_msg "$YELLOW" "日志文件尚不存在：$LOG_PATH"
+        print_msg "$YELLOW" "日志文件尚不存在：$primary_log"
       fi
       ;;
     2)
-      if [ -f "$LOG_PATH" ]; then
+      if [ -f "$primary_log" ]; then
+        print_msg "$BLUE" "日志路径：$primary_log"
         echo
-        tail -n 200 "$LOG_PATH"
+        tail -n 200 "$primary_log"
       else
-        print_msg "$YELLOW" "日志文件尚不存在：$LOG_PATH"
+        print_msg "$YELLOW" "日志文件尚不存在：$primary_log"
       fi
       ;;
     3)
-      open "$LOG_DIR" 2>/dev/null || print_msg "$RED" "无法打开日志目录。"
+      if [ -f "$LOG_PATH" ]; then
+        print_msg "$BLUE" "日志路径：$LOG_PATH"
+        echo
+        tail -n 100 "$LOG_PATH"
+      else
+        print_msg "$YELLOW" "启动日志尚不存在：$LOG_PATH"
+      fi
       ;;
     4)
-      if [ -f "$LOG_PATH" ]; then
-        open "$LOG_PATH"
+      if [ -d "$RUNTIME_LOG_DIR" ]; then
+        open_dir="$RUNTIME_LOG_DIR"
       else
-        print_msg "$YELLOW" "日志文件尚不存在：$LOG_PATH"
+        open_dir="$LOG_DIR"
+      fi
+      open "$open_dir" 2>/dev/null || print_msg "$RED" "无法打开日志目录。"
+      ;;
+    5)
+      if [ -f "$primary_log" ]; then
+        open "$primary_log"
+      else
+        print_msg "$YELLOW" "日志文件尚不存在：$primary_log"
       fi
       ;;
     0)
@@ -1263,7 +1340,7 @@ view_logs() {
 }
 
 password_menu() {
-  local choice new_pass
+  local choice new_pass was_running ok
 
   require_installed || return 1
   prepare_dirs
@@ -1281,13 +1358,22 @@ password_menu() {
       return 0
       ;;
     1)
-      "$APP_BIN" --data "$DATA_DIR" admin random || {
+      was_running=0
+      ok=0
+      if is_running; then
+        was_running=1
+        stop_openlist >/dev/null 2>&1 || true
+      fi
+      if openlist_admin_random; then
+        ok=1
+      fi
+      if [ "$was_running" -eq 1 ]; then
+        print_msg "$BLUE" "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
+        start_openlist >/dev/null 2>&1 || true
+      fi
+      if [ "$ok" -ne 1 ]; then
         print_msg "$RED" "随机密码生成失败。"
         return 1
-      }
-      if is_running; then
-        print_msg "$BLUE" "正在重启 OpenList，使新密码立即生效并清除登录封禁..."
-        restart_openlist
       fi
       ;;
     2)
@@ -1297,15 +1383,24 @@ password_menu() {
         print_msg "$YELLOW" "密码为空，已取消修改。"
         return 0
       fi
-      "$APP_BIN" --data "$DATA_DIR" admin set -- "$new_pass" || {
+      was_running=0
+      ok=0
+      if is_running; then
+        was_running=1
+        stop_openlist >/dev/null 2>&1 || true
+      fi
+      if openlist_admin_set "$new_pass"; then
+        ok=1
+      fi
+      if [ "$was_running" -eq 1 ]; then
+        print_msg "$BLUE" "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
+        start_openlist >/dev/null 2>&1 || true
+      fi
+      if [ "$ok" -ne 1 ]; then
         print_msg "$RED" "设置密码失败。"
         return 1
-      }
-      print_msg "$GREEN" "管理员（admin）密码已重置。"
-      if is_running; then
-        print_msg "$BLUE" "正在重启 OpenList，使新密码立即生效并清除登录封禁..."
-        restart_openlist
       fi
+      print_msg "$GREEN" "管理员（admin）密码已重置。"
       ;;
     *)
       print_msg "$RED" "无效选择。"
