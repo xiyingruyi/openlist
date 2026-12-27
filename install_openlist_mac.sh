@@ -66,7 +66,7 @@ cat > "$MANAGER_PATH" <<'EOF'
 set -u
 
 # 本地管理脚本版本（上传 GitHub 后，选「更新脚本」才会同步到别人机器）
-SCRIPT_VERSION="2026.12.28.2"
+SCRIPT_VERSION="2026.12.28.3"
 
 APP_NAME="OpenList"
 MANAGER_DIR="${OPENLIST_MANAGER_DIR:-$HOME/.openlist-manager}"
@@ -327,6 +327,19 @@ get_local_version() {
   fi
 
   return 1
+}
+
+get_cached_local_version() {
+  local file_ver
+
+  if [ -f "$VERSION_FILE" ]; then
+    file_ver="$(normalize_version "$(cat "$VERSION_FILE" 2>/dev/null)")"
+    if [ -n "$file_ver" ]; then
+      printf '%s\n' "$file_ver"
+      return 0
+    fi
+  fi
+  get_local_version
 }
 
 get_latest_tag() {
@@ -605,7 +618,7 @@ offer_set_password_now() {
 
   echo
   prompt_input "是否现在就设置一个你自己的管理员密码？(Y/N，默认为Y): "
-  choice="$REPLY"
+  choice="${REPLY//[[:space:]]/}"
   if [[ "$choice" = "n" || "$choice" = "N" ]]; then
     return 0
   fi
@@ -628,7 +641,9 @@ offer_set_password_now() {
 
   if [ "$was_running" -eq 1 ]; then
     print_msg "$BLUE" "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
-    start_openlist >/dev/null 2>&1 || true
+    if ! start_openlist >/dev/null 2>&1; then
+      print_msg "$YELLOW" "自动重启失败，请在菜单手动选择「启动 OpenList」。"
+    fi
   fi
 
   if [ "$ok" -ne 1 ]; then
@@ -876,7 +891,7 @@ update_openlist() {
     return 0
   fi
   prompt_input "是否强制重新安装官方包？(Y/N，默认为N): "
-  force_choice="$REPLY"
+  force_choice="${REPLY//[[:space:]]/}"
   if [[ "$force_choice" = "y" || "$force_choice" = "Y" ]]; then
     print_msg "$YELLOW" "正在强制重新安装 $latest_version ..."
     download_and_install "$latest_version" "$latest_tag"
@@ -975,19 +990,31 @@ launchd_start_service() {
 }
 
 wait_for_running_pid() {
-  local seconds="${1:-12}"
-  local i pid=""
+  local seconds="${1:-15}"
+  local i pid="" fallback_pid=""
 
   i=0
   while [ "$i" -lt "$seconds" ]; do
     i=$((i + 1))
     sleep 1
-    pid="$(get_running_pid 2>/dev/null || true)"
+    pid="$(find_pid_by_listen_port 2>/dev/null || true)"
     if [ -n "$pid" ]; then
       printf '%s\n' "$pid"
       return 0
     fi
+    pid="$(get_running_pid 2>/dev/null || true)"
+    if [ -n "$pid" ]; then
+      fallback_pid="$pid"
+      if [ "$i" -ge 4 ] && [ -f "$DATA_DIR/config.json" ]; then
+        printf '%s\n' "$pid"
+        return 0
+      fi
+    fi
   done
+  if [ -n "$fallback_pid" ]; then
+    printf '%s\n' "$fallback_pid"
+    return 0
+  fi
   return 1
 }
 
@@ -1219,7 +1246,12 @@ show_status() {
     log_size="$(wc -c < "$LOG_PATH" | tr -d '[:space:]')"
   fi
   printf "数据目录：%b%s%b\n" "$BLUE" "$DATA_DIR" "$NC"
-  printf "日志文件：%b%s%b（%s 字节）\n" "$BLUE" "$LOG_PATH" "$NC" "$log_size"
+  if [ -f "$RUNTIME_LOG_PATH" ]; then
+    local runtime_log_size
+    runtime_log_size="$(wc -c < "$RUNTIME_LOG_PATH" | tr -d '[:space:]')"
+    printf "运行日志：%b%s%b（%s 字节）\n" "$BLUE" "$RUNTIME_LOG_PATH" "$NC" "${runtime_log_size:-0}"
+  fi
+  printf "启动日志：%b%s%b（%s 字节）\n" "$BLUE" "$LOG_PATH" "$NC" "$log_size"
 }
 
 print_menu_summary() {
@@ -1231,7 +1263,7 @@ print_menu_summary() {
 
   port="$(get_http_port)"
   if [ -x "$APP_BIN" ]; then
-    ver="$(get_local_version 2>/dev/null || echo 未知)"
+    ver="$(get_cached_local_version 2>/dev/null || echo 未知)"
   fi
   pid="$(get_running_pid 2>/dev/null || true)"
   if [ -n "$pid" ]; then
@@ -1254,13 +1286,13 @@ open_console() {
   local console_url
 
   require_cmd "open" "macOS 自带 open 命令。" || return 1
-  console_url="$(get_console_url)"
 
   if ! get_running_pid >/dev/null 2>&1; then
     print_msg "$YELLOW" "OpenList 尚未运行，正在自动启动..."
     start_openlist || return 1
   fi
 
+  console_url="$(get_console_url)"
   open "$console_url"
   print_msg "$GREEN" "已使用默认浏览器打开 OpenList 控制台。"
   printf "地址：%b%s%b\n" "$BLUE" "$console_url" "$NC"
@@ -1369,7 +1401,9 @@ password_menu() {
       fi
       if [ "$was_running" -eq 1 ]; then
         print_msg "$BLUE" "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
-        start_openlist >/dev/null 2>&1 || true
+        if ! start_openlist >/dev/null 2>&1; then
+          print_msg "$YELLOW" "自动重启失败，请在菜单手动选择「启动 OpenList」。"
+        fi
       fi
       if [ "$ok" -ne 1 ]; then
         print_msg "$RED" "随机密码生成失败。"
@@ -1394,7 +1428,9 @@ password_menu() {
       fi
       if [ "$was_running" -eq 1 ]; then
         print_msg "$BLUE" "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
-        start_openlist >/dev/null 2>&1 || true
+        if ! start_openlist >/dev/null 2>&1; then
+          print_msg "$YELLOW" "自动重启失败，请在菜单手动选择「启动 OpenList」。"
+        fi
       fi
       if [ "$ok" -ne 1 ]; then
         print_msg "$RED" "设置密码失败。"
@@ -1498,21 +1534,22 @@ remove_entry() {
 }
 
 full_uninstall() {
-  local confirm
+  local confirm confirm2
 
   print_msg "$RED" "警告：此操作将删除 OpenList 程序、数据、日志、自启项及本脚本本身。"
   print_msg "$YELLOW" "数据目录：$DATA_DIR"
   prompt_input "确认继续吗？(Y/N，默认为N): "
-  confirm="$REPLY"
+  confirm="${REPLY//[[:space:]]/}"
 
   if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
     print_msg "$YELLOW" "已取消卸载。"
     return 0
   fi
 
-  prompt_input "请再次输入 YES 以确认彻底删除: "
-  if [[ "$REPLY" != "YES" ]]; then
-    print_msg "$YELLOW" "确认词不匹配，已取消卸载。"
+  prompt_input "请再次确认彻底删除（所有配置与数据将无法恢复）？(Y/N，默认为N): "
+  confirm2="${REPLY//[[:space:]]/}"
+  if [[ "$confirm2" != "y" && "$confirm2" != "Y" ]]; then
+    print_msg "$YELLOW" "已取消卸载。"
     return 0
   fi
 
@@ -1531,16 +1568,19 @@ full_uninstall() {
 }
 
 update_script() {
-  local temp_installer remote_ver force_choice
+  local temp_installer remote_ver force_choice cache_bust_url
 
   require_cmd "curl" "macOS 通常自带 curl。" || return 1
   prepare_dirs
   temp_installer="$TMP_DIR/install_openlist_mac.sh"
 
   print_msg "$BLUE" "正在从 GitHub 获取最新脚本..."
-  if ! curl -fsSL -A "$CURL_UA" -H "Cache-Control: no-cache" "$INSTALLER_URL" -o "$temp_installer"; then
-    print_msg "$RED" "下载安装脚本失败。"
-    return 1
+  cache_bust_url="${INSTALLER_URL}?t=$(date +%s)"
+  if ! curl -fsSL -A "$CURL_UA" -H "Cache-Control: no-cache" "$cache_bust_url" -o "$temp_installer"; then
+    if ! curl -fsSL -A "$CURL_UA" -H "Cache-Control: no-cache" "$INSTALLER_URL" -o "$temp_installer"; then
+      print_msg "$RED" "下载安装脚本失败。"
+      return 1
+    fi
   fi
   if [ ! -s "$temp_installer" ]; then
     print_msg "$RED" "下载的安装脚本为空。"
@@ -1559,7 +1599,7 @@ update_script() {
         return 0
       fi
       prompt_input "是否强制重新覆盖本地脚本？(Y/N，默认为N): "
-      force_choice="$REPLY"
+      force_choice="${REPLY//[[:space:]]/}"
       if [[ "$force_choice" != "y" && "$force_choice" != "Y" ]]; then
         rm -f "$temp_installer"
         print_msg "$BLUE" "已跳过覆盖。"
@@ -1573,7 +1613,7 @@ update_script() {
         return 0
       fi
       prompt_input "是否仍要使用远端版本覆盖本地脚本？(Y/N，默认为N): "
-      force_choice="$REPLY"
+      force_choice="${REPLY//[[:space:]]/}"
       if [[ "$force_choice" != "y" && "$force_choice" != "Y" ]]; then
         rm -f "$temp_installer"
         print_msg "$BLUE" "已取消覆盖。"
@@ -1585,10 +1625,12 @@ update_script() {
   chmod +x "$temp_installer"
 
   print_msg "$BLUE" "正在更新本地脚本..."
-  OPENLIST_SKIP_MENU_AUTORUN=1 zsh "$temp_installer" || {
+  if ! OPENLIST_SKIP_MENU_AUTORUN=1 zsh "$temp_installer"; then
+    rm -f "$temp_installer"
     print_msg "$RED" "执行安装脚本失败。"
     return 1
-  }
+  fi
+  rm -f "$temp_installer"
 
   print_msg "$GREEN" "脚本更新完成。"
   if [[ -t 0 && -t 1 ]]; then

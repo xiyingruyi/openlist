@@ -37,7 +37,7 @@ $MenuScriptContent = @'
 $ErrorActionPreference = 'Continue'
 
 # 本地管理脚本版本（上传 GitHub 后，选「更新脚本」才会同步到别人机器）
-$ScriptVersion = "2026.12.28.2"
+$ScriptVersion = "2026.12.28.3"
 
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -753,7 +753,7 @@ function Offer-SetPasswordNow {
 
     Write-Host ""
     $choice = Read-UserInput "是否现在就设置一个你自己的管理员密码？(Y/N，默认为Y): "
-    if ($choice -match '^[nN]$') {
+    if ($null -ne $choice -and $choice.Trim() -match '^[nN]$') {
         return
     }
 
@@ -772,7 +772,9 @@ function Offer-SetPasswordNow {
     $ok = Invoke-OpenListAdminSet -Password $newPass
     if ($wasRunning) {
         Write-Msg 'Cyan' "正在重新启动 OpenList，使配置立即生效..."
-        $null = Start-OpenList -Quiet -NonInteractive
+        if (-not (Start-OpenList -Quiet -NonInteractive)) {
+            Write-Msg 'Yellow' "自动重启失败，请在菜单手动选择「启动 OpenList」。"
+        }
     }
 
     if (-not $ok) {
@@ -1116,7 +1118,7 @@ function Update-OpenList {
         return
     }
     $forceChoice = Read-UserInput "是否强制重新安装官方包？(Y/N，默认为N): "
-    if ($forceChoice -match '^[yY]$') {
+    if ($null -ne $forceChoice -and $forceChoice.Trim() -match '^[yY]$') {
         Write-Msg 'Yellow' "正在强制重新安装 $latestVersion ..."
         $null = Download-AndInstall -LatestVersion $latestVersion -LatestTag $latestTag
     } else {
@@ -1471,7 +1473,13 @@ function Show-Status {
 
     Write-Host -NoNewline "数据目录："
     Write-Host $DataDir -ForegroundColor Cyan
-    Write-Host -NoNewline "日志文件："
+    if (Test-Path -LiteralPath $RuntimeLogPath) {
+        $runtimeLogSize = 0
+        try { $runtimeLogSize = (Get-Item -LiteralPath $RuntimeLogPath).Length } catch {}
+        Write-Host -NoNewline "运行日志："
+        Write-Host "$RuntimeLogPath（$runtimeLogSize 字节）" -ForegroundColor Cyan
+    }
+    Write-Host -NoNewline "启动日志："
     Write-Host "$LogPath（$logSize 字节）" -ForegroundColor Cyan
 }
 
@@ -1642,7 +1650,9 @@ function Show-PasswordMenu {
             $ok = Invoke-OpenListAdminRandom
             if ($wasRunning) {
                 Write-Msg 'Cyan' "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
-                $null = Start-OpenList -Quiet -NonInteractive
+                if (-not (Start-OpenList -Quiet -NonInteractive)) {
+                    Write-Msg 'Yellow' "自动重启失败，请在菜单手动选择「启动 OpenList」。"
+                }
             }
             if (-not $ok) {
                 Write-Msg 'Red' "随机密码生成失败。"
@@ -1662,7 +1672,9 @@ function Show-PasswordMenu {
             $ok = Invoke-OpenListAdminSet -Password $newPass
             if ($wasRunning) {
                 Write-Msg 'Cyan' "正在重新启动 OpenList，使新密码立即生效并清除登录封禁..."
-                $null = Start-OpenList -Quiet -NonInteractive
+                if (-not (Start-OpenList -Quiet -NonInteractive)) {
+                    Write-Msg 'Yellow' "自动重启失败，请在菜单手动选择「启动 OpenList」。"
+                }
             }
             if (-not $ok) {
                 Write-Msg 'Red' "设置密码失败。"
@@ -1710,15 +1722,25 @@ function Invoke-OfficialCommand {
 }
 
 function Remove-BinFromUserPath {
+    $normalizedTarget = $BinDir.TrimEnd('\')
     try {
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if (-not $userPath) { return }
-        $normalizedTarget = $BinDir.TrimEnd('\')
-        $kept = @($userPath -split ';' | Where-Object {
-            $entry = $_.Trim()
-            $entry -and (-not $entry.TrimEnd('\').Equals($normalizedTarget, [System.StringComparison]::OrdinalIgnoreCase))
-        })
-        [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+        if ($userPath) {
+            $kept = @($userPath -split ';' | Where-Object {
+                $entry = $_.Trim()
+                $entry -and (-not $entry.TrimEnd('\').Equals($normalizedTarget, [System.StringComparison]::OrdinalIgnoreCase))
+            })
+            [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+        }
+    } catch {}
+    try {
+        if ($env:Path) {
+            $keptSession = @($env:Path -split ';' | Where-Object {
+                $entry = $_.Trim()
+                $entry -and (-not $entry.TrimEnd('\').Equals($normalizedTarget, [System.StringComparison]::OrdinalIgnoreCase))
+            })
+            $env:Path = ($keptSession -join ';')
+        }
     } catch {}
 }
 
@@ -1726,19 +1748,25 @@ function Invoke-FullUninstall {
     Write-Msg 'Red' "警告：此操作将删除 OpenList 程序、数据、日志、自启项及本脚本本身。"
     Write-Msg 'Yellow' "数据目录：$DataDir"
     $confirm = Read-UserInput "确认继续吗？(Y/N，默认为N): "
-    if ($confirm -notmatch '^[yY]$') {
+    if ($null -eq $confirm -or $confirm.Trim() -notmatch '^[yY]$') {
         Write-Msg 'Yellow' "已取消卸载。"
         return
     }
 
-    $confirmWord = Read-UserInput "请再次输入 YES 以确认彻底删除: "
-    if ($confirmWord -cne 'YES') {
-        Write-Msg 'Yellow' "确认词不匹配，已取消卸载。"
+    $confirm2 = Read-UserInput "请再次确认彻底删除（所有配置与数据将无法恢复）？(Y/N，默认为N): "
+    if ($null -eq $confirm2 -or $confirm2.Trim() -notmatch '^[yY]$') {
+        Write-Msg 'Yellow' "已取消卸载。"
         return
     }
 
     Remove-Item -LiteralPath $AutostartFlag -Force -ErrorAction SilentlyContinue
     Stop-OpenList -Quiet
+    if (Test-IsRunning) {
+        Write-Msg 'Red' "无法停止正在运行的 OpenList 进程（可能曾以管理员身份启动）。"
+        Write-Msg 'Yellow' "请以管理员身份打开终端后再执行彻底卸载，本次已中止，避免残留。"
+        return
+    }
+
     Remove-AutostartEntries
     Remove-BinFromUserPath
 
@@ -1746,9 +1774,13 @@ function Invoke-FullUninstall {
     try { Set-Location -LiteralPath $env:USERPROFILE } catch {}
     Start-Sleep -Milliseconds 300
 
+    $failedItems = New-Object System.Collections.Generic.List[string]
     foreach ($dir in @($DataDir, $RunDir, $LogDir, $ManagerDir)) {
         if (Test-Path -LiteralPath $dir) {
             Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $dir) {
+                $failedItems.Add($dir)
+            }
         }
     }
 
@@ -1759,6 +1791,18 @@ function Invoke-FullUninstall {
                 Remove-Item -LiteralPath $LocalOpenListRoot -Force -ErrorAction SilentlyContinue
             }
         }
+    }
+
+    if ((Get-AutostartMode) -ne 'none') {
+        $failedItems.Add("开机自启项 ($TaskName)")
+    }
+
+    if ($failedItems.Count -gt 0) {
+        Write-Msg 'Yellow' "卸载完成，但以下项目未能删除（可能被占用或权限不足，请手动清理或以管理员权限重试）："
+        foreach ($item in $failedItems) {
+            Write-Host "  - $item" -ForegroundColor Yellow
+        }
+        exit 1
     }
 
     Write-Msg 'Green' "OpenList 已彻底卸载完成。"
@@ -1808,7 +1852,7 @@ function Update-Script {
                 return
             }
             $forceChoice = Read-UserInput "是否强制重新覆盖本地脚本？(Y/N，默认为N): "
-            if ($forceChoice -notmatch '^[yY]$') {
+            if ($null -eq $forceChoice -or $forceChoice.Trim() -notmatch '^[yY]$') {
                 Remove-Item -LiteralPath $tempInstaller -Force -ErrorAction SilentlyContinue
                 Write-Msg 'Cyan' "已跳过覆盖。"
                 return
@@ -1821,7 +1865,7 @@ function Update-Script {
                 return
             }
             $forceChoice = Read-UserInput "是否仍要使用远端版本覆盖本地脚本？(Y/N，默认为N): "
-            if ($forceChoice -notmatch '^[yY]$') {
+            if ($null -eq $forceChoice -or $forceChoice.Trim() -notmatch '^[yY]$') {
                 Remove-Item -LiteralPath $tempInstaller -Force -ErrorAction SilentlyContinue
                 Write-Msg 'Cyan' "已取消覆盖。"
                 return
